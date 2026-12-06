@@ -42,6 +42,9 @@ training data (offline only)
    **`notebooks/08_train_emotion_predictor.ipynb`** → `emotion_predictor_<run>.pt`, then notebook 04 with
    `USE_EMOTION = True` and `USE_EMOTION_PREDICTOR = True`: the avatar's emotion follows what Aiden says.
    See [Automatic emotion](#automatic-emotion-emotion-predictor) below.
+   Notebook 04 has both ON by default and downloads all three trained models (emotion adapter, emotion
+   renderer, emotion predictor) from `Darknsu/qwen-avatar-emotions-models-v1` (`EMOTION_MODELS_REPO`; files
+   at the repo root, found by their training names).
 
 Notebooks 1 and 2 clone this repository, install everything, use **all GPUs** automatically, log to
 `logs/` and resume after any interruption by simply running them again.
