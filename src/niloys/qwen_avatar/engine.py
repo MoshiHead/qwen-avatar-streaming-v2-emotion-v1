@@ -9,6 +9,13 @@
 
 The student, its CUDA-graphed sampler and the renderer loader are the shipped try19 code,
 imported unchanged; only the input features differ.
+
+Emotion (optional, QWEN_EMOTION_V1, notebooks/05 + 06): with `emotion_pack` the student is the
+EmotionMotionStudent (base adapter + merged emotion LoRA, qwen_avatar/emotion.py). It runs the SAME
+try19 sampler and CUDA graph; every step computes [original, emotion] rows and returns
+original + cfg * (emotion - original). The label / guidance / strength live in model buffers, so
+set_emotion() switches live without re-capturing the graph (applied by the producer thread between
+steps, with the barge-in crossfade). Without `emotion_pack` nothing changes.
 """
 from __future__ import annotations
 
@@ -17,6 +24,8 @@ import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
+
+import threading
 
 import numpy as np
 import torch
@@ -36,7 +45,10 @@ from qwen_avatar.timeline import STEP                          # noqa: E402
 
 class AudioMotionEngine:
     def __init__(self, student_ckpt: str, renderer_path: str, mimi_path: str, device: str = "cuda",
-                 motion_gain: float | None = None, blend_frames: int = 6, warmup: bool = True):
+                 motion_gain: float | None = None, blend_frames: int = 6, warmup: bool = True,
+                 emotion_pack: str | None = None, emotion: str | None = None,
+                 emotion_cfg: float | None = None, emotion_strength: float | None = None,
+                 emotion_offset: float | None = None):
         self.device = torch.device(device)
         if self.device.type == "cuda" and self.device.index is None:
             # "cuda" -> "cuda:N": torch.cuda.set_device() (used by the service's producer
@@ -53,11 +65,35 @@ class AudioMotionEngine:
                              "the Helium student cannot be driven by audio")
         self.k = int(af["context"])
         self.L = int(af["lookahead"])
-        model, cfg = t19.load_student(student_ckpt, self.device)
+        self.emotion_pack = None
+        self._emo_lock = threading.Lock()
+        self._emo_pending: dict | None = None
+        if emotion_pack:
+            from qwen_avatar import emotion as EMO
+            self._EMO = EMO
+            model, cfg, _bp, epack = EMO.load_emotion_student(student_ckpt, emotion_pack, self.device)
+            self.emotion_pack = str(emotion_pack)
+            d = epack.get("defaults") or {}
+            self.emo = {"emotion": EMO.emotion_name(EMO.emotion_index(d.get("emotion", "none"))),
+                        "cfg": float(d.get("cfg_scale", 1.5)), "strength": float(d.get("strength", 1.0)),
+                        "offset": float(d.get("offset", 0.0))}
+            self.emo_offsets = EMO.offset_table(model).to(self.device)            # [7,32] raw avatar units
+            self.emo_eval = {k: v for k, v in (epack.get("eval") or {}).items() if not isinstance(v, dict)}
+            self.emo_step = epack.get("step")
+            self._off_cur = torch.zeros(32, device=self.device)
+            self.set_emotion(emotion if emotion not in (None, "") else self.emo["emotion"],
+                             cfg=emotion_cfg if emotion_cfg is not None else self.emo["cfg"],
+                             strength=emotion_strength if emotion_strength is not None else self.emo["strength"],
+                             offset=emotion_offset if emotion_offset is not None else self.emo["offset"],
+                             blend=False)
+        else:
+            model, cfg = t19.load_student(student_ckpt, self.device)
         if cfg.helium_dim != int(af["feat_dim"]) * (self.k + 1):
             raise SystemExit(f"feature size mismatch: student {cfg.helium_dim} vs "
                              f"{af['feat_dim']}x{self.k + 1}")
         self.model, self.cfg = model, cfg
+        if self.emotion_pack:
+            self._apply_emotion()                       # start label / guidance into the buffers
         self.gain = float(motion_gain) if motion_gain is not None else float(pack.get("suggested_gain", 1.0))
         self.blend_frames = int(blend_frames)
         # jump_thresh=inf: no automatic crossfades; force_blend() is used on barge-in.
@@ -81,7 +117,8 @@ class AudioMotionEngine:
         self.timing = {"feat_student_ms": 0.0, "render_ms": 0.0}
         print(f"[qwen_avatar] engine ready: context={self.k} lookahead={self.L} "
               f"({self.L * 80} ms) gain={self.gain:.2f} blend={self.blend_frames}f "
-              f"blink_len={self.blink_len} device={self.device}", flush=True)
+              f"blink_len={self.blink_len} device={self.device} renderer={Path(renderer_path).name} "
+              f"emotion={self.emotion_info() if self.emotion_pack else 'off'}", flush=True)
         if warmup:
             self.warmup()
 
@@ -95,14 +132,75 @@ class AudioMotionEngine:
     def step(self, pcm: np.ndarray) -> torch.Tensor:
         """float32 [1920] (audio step t) -> motion [2,32] of step t-L (device tensor)."""
         t0 = time.perf_counter()
+        if self.emotion_pack and self._emo_pending is not None:
+            self._apply_emotion()
         x = torch.from_numpy(np.ascontiguousarray(pcm, dtype=np.float32)).to(self.device)
         z = self.ctx.push(self.fx.step(x))
         motion, _info = self.sampler(self.holder, z, 2)
+        if self.emotion_pack:
+            motion = self._display_offset(motion)
         self.timing["feat_student_ms"] = (time.perf_counter() - t0) * 1000.0
         return motion
 
+    # ------------------------------------------------------------ emotion (optional)
+    def set_emotion(self, emotion=None, cfg: float | None = None, strength: float | None = None,
+                    offset: float | None = None, blend: bool = True) -> dict:
+        """Thread-safe request; applied by the thread that runs step() before its next step.
+        emotion: neutral|happy|sad|angry|surprise|disgust|none (none = the original adapter)."""
+        if not self.emotion_pack:
+            raise RuntimeError("no emotion adapter loaded (start the service with --emotion_pack)")
+        req = {}
+        if emotion is not None:
+            req["emotion"] = self._EMO.emotion_name(self._EMO.emotion_index(emotion))   # validates
+        if cfg is not None:
+            req["cfg"] = float(min(max(float(cfg), 0.0), 6.0))
+        if strength is not None:
+            req["strength"] = float(min(max(float(strength), 0.0), 3.0))
+        if offset is not None:
+            req["offset"] = float(min(max(float(offset), -1.0), 2.0))
+        req["blend"] = bool(blend)
+        with self._emo_lock:
+            cur = dict(self._emo_pending or {})
+            cur.update(req)
+            cur["blend"] = cur.get("blend", False) or req["blend"]
+            self._emo_pending = cur
+        return {**self.emo, **{k: v for k, v in req.items() if k != "blend"}}
+
+    def _apply_emotion(self) -> None:
+        with self._emo_lock:
+            req, self._emo_pending = self._emo_pending, None
+        if not req:
+            return
+        changed = any(k in req and req[k] != self.emo.get(k) for k in ("emotion", "cfg", "strength"))
+        for k in ("emotion", "cfg", "strength", "offset"):
+            if k in req:
+                self.emo[k] = req[k]
+        self.model.set_runtime(emotion=self.emo["emotion"], cfg_scale=self.emo["cfg"],
+                               strength=self.emo["strength"])
+        if changed and req.get("blend"):
+            self.force_blend()
+        print(f"[qwen_avatar] emotion -> {self.emotion_info()}", flush=True)
+
+    def _display_offset(self, motion: torch.Tensor) -> torch.Tensor:
+        """PersonaPlex's emotion_offset lever: + offset * data-driven expression offset of the
+        current label (raw avatar units), eased in/out (~0.5 s) so a change never jumps."""
+        e = self._EMO.emotion_index(self.emo["emotion"])
+        target = self.emo_offsets[e] * float(self.emo["offset"])
+        self._off_cur.mul_(0.85).add_(target, alpha=0.15)
+        if float(self._off_cur.abs().max()) < 1e-6:
+            return motion
+        return motion + self._off_cur.to(motion.dtype)
+
+    def emotion_info(self) -> dict | None:
+        if not self.emotion_pack:
+            return None
+        return {"emotion": self.emo["emotion"], "cfg": self.emo["cfg"], "strength": self.emo["strength"],
+                "offset": self.emo["offset"], "pack": Path(self.emotion_pack).name, "step": self.emo_step,
+                "pending": self._emo_pending is not None,
+                "emotions": ["none", "neutral", "happy", "sad", "angry", "surprise", "disgust"]}
+
     def force_blend(self) -> None:
-        """Crossfade the next frames from the last shown pose (barge-in, discontinuity)."""
+        """Crossfade the next frames from the last shown pose (barge-in, discontinuity, emotion change)."""
         ss = self.holder.stream_state
         if not isinstance(ss, dict) or ss.get(t19.LAST_KEY) is None or self.blend_frames <= 0:
             return

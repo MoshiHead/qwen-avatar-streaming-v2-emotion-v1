@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from aiohttp import WSMsgType, web
 
 from avatar_sink import AvatarSink
-from live_session import Connection, Reply
+from live_session import SEARCH_ACK, Connection, Reply, code_spoken, found_line
 
 
 def wav_b64(samples, rate=24000):
@@ -27,14 +27,15 @@ def wav_b64(samples, rate=24000):
 class FakeService:
     """Speaks the qwen_avatar service protocol: hello, then one ADAV packet per QSPK clause."""
 
-    def __init__(self):
+    def __init__(self, **hello):
         self.binary, self.text = [], []
         self.ready = asyncio.Event()
+        self.hello = hello
 
     async def handle(self, request):
         ws = web.WebSocketResponse()
         await ws.prepare(request)
-        await ws.send_str(json.dumps({'type': 'hello', 'lookahead_ms': 160, 'gain': 1.1}))
+        await ws.send_str(json.dumps({'type': 'hello', 'lookahead_ms': 160, 'gain': 1.1, **self.hello}))
         self.ready.set()
         async for msg in ws:
             if msg.type == WSMsgType.BINARY:
@@ -93,12 +94,34 @@ class SinkTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(struct.unpack_from('<I', relayed[0], 4)[0], 7)
             await sink.close()
 
+    async def test_clause_text_message(self):
+        async with FakeService() as svc:                       # an older service / no predictor
+            sink = AvatarSink(f'http://127.0.0.1:{svc.port}', None, retry_s=0.05)
+            await sink.start()
+            await until(lambda: sink.available and sink.hello)
+            self.assertFalse(sink.wants_text)
+            self.assertFalse(await sink.speak_text(4, 1, 'Hello.'))
+            await sink.close()
+        async with FakeService(emotion_auto={'state': 'ready'}) as svc:
+            sink = AvatarSink(f'http://127.0.0.1:{svc.port}', None, retry_s=0.05)
+            await sink.start()
+            await until(lambda: sink.available and sink.hello)
+            self.assertTrue(sink.wants_text)
+            self.assertTrue(await sink.speak_text(4, 2, 'Oh no, I am sorry.', user='My cat died.',
+                                                  prev='Hi there.'))
+            await until(lambda: any(m.get('type') == 'text' for m in svc.text))
+            msg = next(m for m in svc.text if m.get('type') == 'text')
+            self.assertEqual(msg, {'type': 'text', 'epoch': 4, 'seq': 2, 'text': 'Oh no, I am sorry.',
+                                   'user': 'My cat died.', 'prev': 'Hi there.', 'code': False})
+            await sink.close()
+
     async def test_unavailable_service_never_blocks(self):
         sink = AvatarSink('ws://127.0.0.1:9', None, retry_s=0.05)
         await asyncio.wait_for(sink.start(), 0.5)
         await asyncio.sleep(0.1)
         self.assertFalse(sink.available)
         self.assertFalse(await sink.speak_wav(wav_b64([1]), 1, 1))
+        self.assertFalse(await sink.speak_text(1, 1, 'Hello.'))
         await sink.cancel(1)                     # no-op, no exception
         await sink.close()
 
@@ -148,6 +171,46 @@ class ControllerAvatarTests(unittest.IsolatedAsyncioTestCase):
         r.speech.put_nowait(None)
         await c.speak(r)
         self.assertEqual([m['type'] for m in out if m['type'] in ('audio', 'avatar_clause')], ['audio'])
+
+    async def test_clause_text_precedes_its_audio(self):
+        c, out, avatar = self.connection(True)
+
+        async def speak_text(epoch, seq, text, user='', prev='', code=False):
+            avatar.calls.append(('text', epoch, seq, text, user, prev, code))
+            return True
+
+        avatar.speak_text, avatar.wants_text = speak_text, True
+        c.history.append([{'role': 'user', 'content': 'Hi'},
+                          {'role': 'assistant', 'content': 'Hello! How can I help?'}])
+        r = c.reply = Reply(6, 'what is the dollar rate')
+        r.speech.put_nowait(SEARCH_ACK)
+        r.speech.put_nowait('It is about one hundred twenty taka.')
+        r.speech.put_nowait(None)
+        await c.speak(r)
+        ctx = ('what is the dollar rate', 'Hello! How can I help?')
+        self.assertEqual(avatar.calls, [('text', 6, 1, SEARCH_ACK, *ctx, True), ('speak', 6, 1),
+                                        ('text', 6, 2, 'It is about one hundred twenty taka.', *ctx, False),
+                                        ('speak', 6, 2)])
+
+    async def test_no_text_unless_the_avatar_wants_it(self):
+        c, out, avatar = self.connection(True)
+
+        async def speak_text(*a, **k):
+            avatar.calls.append(('text',))
+            return True
+
+        avatar.speak_text = speak_text                  # no wants_text (e.g. a mock): text is not sent
+        r = c.reply = Reply(7, 'question')
+        r.speech.put_nowait('Hello there.')
+        r.speech.put_nowait(None)
+        await c.speak(r)
+        self.assertEqual(avatar.calls, [('speak', 7, 1)])
+
+    def test_code_spoken_lines(self):
+        self.assertTrue(code_spoken(SEARCH_ACK))
+        self.assertTrue(code_spoken(found_line({'answer': 'The rate is 122 taka. More text.'})))
+        self.assertTrue(code_spoken('This is a demo forecast, not live weather.'))
+        self.assertFalse(code_spoken('I am so sorry to hear that.'))
 
     async def test_cancel_reaches_the_avatar(self):
         c, out, avatar = self.connection(True)

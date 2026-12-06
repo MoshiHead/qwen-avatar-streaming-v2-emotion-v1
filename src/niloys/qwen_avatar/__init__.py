@@ -19,4 +19,24 @@ At runtime the avatar is: Mimi encoder features -> CausalMotionStudent -> Distil
     check_service.py    end-to-end protocol check of a running service (Qwen's exact messages)
     timeline.py         torch-free real-time plumbing (segment FIFO, packet format, pacer)
     test_timeline.py    unit tests of the plumbing
+
+Emotion (optional; notebooks 05 + 06, loaded by engine/service with --emotion_pack):
+    emotion.py                  emotion LoRA + CFG conditioning on the adapter, pack format, live switching
+    emotion_data.py             labelled emotion clips -> Mimi features + retargeted motion targets
+    train_emotion.py            emotion LoRA training (PersonaPlex EMOTION_V5 recipe, mapped to the adapter)
+    test_emotion.py             equivalence / CUDA-graph / live-switch checks of an emotion pack
+    emotion_preview.py          neutral|happy|... comparison grids
+    train_emotion_renderer.py   DistilledRenderer re-distilled on emotional motion (-> renderer_emotion.pt)
+
+Automatic emotion (optional; notebooks 07 + 08, loaded by the service with --emotion_predictor):
+    emotion_text.py             torch-free: labels, Aiden's clause segmentation (== live_session), model
+                                inputs, code-spoken phrases, the per-reply decision with hysteresis
+    emo_pred_data.py            dataset generation with a Qwen3 LLM + blind judge (vLLM / transformers env)
+    emo_pred_build.py           filter, dedup, balance, split, validate, report (stdlib)
+    emotion_challenge.jsonl     hand-written challenge set (never generated)
+    train_emotion_predictor.py  RoBERTa emotion classifier training (single GPU / DDP), evaluation, export
+    emotion_predictor.py        runtime loader of the exported pack (+ parity / latency CLI)
+    emotion_auto.py             service controller: clause text -> prediction -> emotion at that clause's audio
+    test_emotion_text.py        unit tests (segmentation parity, decider, controller, service integration)
+    test_emo_pred_pipeline.py   data pipeline test with a fake LLM (plan, shards, resume, build)
 """

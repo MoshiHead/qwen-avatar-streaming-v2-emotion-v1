@@ -12,7 +12,10 @@ This sink
     AV01's chunks_done slot carries flags (1 first, 2 last packet of a clause, 4 speech)
     and its reserved slot the clause seq; epoch 0 is silence / idle motion;
   * forwards barge-in (cancel epoch) and whether a browser is watching (viewer), so the
-    service renders nothing while no one is connected.
+    service renders nothing while no one is connected;
+  * sends each clause's TEXT before its TTS ({"type":"text",epoch,seq,text,user,prev}) so a
+    service with an emotion predictor (AVATAR_EMOTION_PREDICTOR) picks the avatar's emotion
+    from Aiden's reply while the audio is synthesised; older services ignore the message.
 The browser plays the packets on an audio clock and reports playing/played per clause
 exactly as in browser-audio mode, so the controller's pacing and transcript logic are the
 same in both modes.
@@ -62,6 +65,12 @@ class AvatarSink:
     def available(self):
         return self.ws is not None and not self.ws.closed
 
+    @property
+    def wants_text(self):
+        """True when the connected service runs an emotion predictor (its hello has emotion_auto):
+        only then is the clause text sent (older services / no predictor: nothing changes)."""
+        return bool(self.available and self.hello and self.hello.get('emotion_auto'))
+
     # ---------------- connection
     async def start(self):
         """Start the background connect loop (returns at once; safe to call repeatedly)."""
@@ -95,6 +104,10 @@ class AvatarSink:
                                   f'gain={data.get("gain")}', flush=True)
                         elif data.get('type') == 'rejected':
                             LOG.warning('avatar refused a clause (%s bytes)', data.get('bytes'))
+                        elif data.get('type') == 'emotion_auto':
+                            print(f'AVATAR_EMOTION {data.get("emotion")} reason={data.get("reason")} '
+                                  f'p={data.get("p")} epoch={data.get("epoch")} seq={data.get("seq")}'
+                                  f'{" late" if data.get("late") else ""}', flush=True)
                     elif msg.type in (aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSE):
                         break
             except asyncio.CancelledError:
@@ -148,6 +161,15 @@ class AvatarSink:
             return False
         self.clauses += 1
         return True
+
+    async def speak_text(self, epoch: int, seq: int, text: str, user: str = '', prev: str = '',
+                         code: bool = False) -> bool:
+        """The clause text, sent BEFORE its audio (auto emotion). Never blocks speech."""
+        if not self.wants_text:
+            return False
+        return await self._send_json({'type': 'text', 'epoch': int(epoch), 'seq': int(seq),
+                                      'text': str(text), 'user': str(user or '')[-600:],
+                                      'prev': str(prev or '')[-600:], 'code': bool(code)})
 
     async def cancel(self, epoch: int):
         """Barge-in: drop queued and held audio of this reply and every earlier one."""

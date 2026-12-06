@@ -18,6 +18,16 @@ Barge-in
     {"type":"cancel","epoch":E}: queued clauses of epochs <= E are dropped and refused if
     they arrive later, held audio in the lookahead line is muted, and motion crossfades from
     the last shown pose. The browser drops packets of epochs <= E on its own.
+Emotion (optional, --emotion_pack; notebooks/05 + 06)
+    The emotion adapter runs inside the same CUDA-graphed student step. Change it live with a
+    websocket text message {"type":"emotion","emotion":"happy","cfg":1.5,"strength":1.0,"offset":0}
+    (any field optional; emotion none = the original adapter) or HTTP POST /emotion with the same
+    JSON; GET /emotion reports it. Applied by the producer between steps with a crossfade.
+Automatic emotion (optional, --emotion_predictor; notebooks/07 + 08, qwen_avatar/emotion_auto.py)
+    The Qwen side sends {"type":"text","epoch","seq","text","user","prev"} for each clause
+    before its TTS; a text classifier predicts the tone of Aiden's reply so far, and the producer
+    switches the emotion exactly when that clause's audio enters the student. POST /emotion
+    {"auto": false|true} turns it off/on; a manual emotion pauses it until {"auto": true}.
 Idle
     Silence is a normal input (the student was trained on PersonaPlex's silences), so the
     face keeps its idle motion. Nothing is rendered while no browser is watching
@@ -88,7 +98,12 @@ class AvatarService:
         if engine is None:
             from qwen_avatar.engine import AudioMotionEngine
             engine = AudioMotionEngine(args.student, args.renderer, args.mimi, args.device,
-                                       motion_gain=args.motion_gain, blend_frames=args.blend_frames)
+                                       motion_gain=args.motion_gain, blend_frames=args.blend_frames,
+                                       emotion_pack=getattr(args, "emotion_pack", None) or None,
+                                       emotion=getattr(args, "emotion", None) or None,
+                                       emotion_cfg=getattr(args, "emotion_cfg", None),
+                                       emotion_strength=getattr(args, "emotion_strength", None),
+                                       emotion_offset=getattr(args, "emotion_offset", None))
         self.eng = engine
         self.L = int(engine.L)
         self.fifo = TL.SegmentFifo(args.max_queue_s)
@@ -120,12 +135,68 @@ class AvatarService:
         self.self_test_ms: float | None = None
         self.t_step = deque(maxlen=500)
         self.t_jpeg = deque(maxlen=500)
+        self.auto = None
+        self.auto_error: str | None = None
+        self._init_auto()
+
+    def _init_auto(self) -> None:
+        """Emotion predictor -> automatic emotion (only with an emotion adapter loaded)."""
+        path = getattr(self.args, "emotion_predictor", "") or ""
+        if not path:
+            return
+        if self.emotion_info() is None:
+            self.auto_error = "--emotion_predictor needs --emotion_pack (no emotion adapter loaded)"
+            print(f"[qwen_avatar] WARNING: {self.auto_error}; auto emotion is off", flush=True)
+            return
+        from qwen_avatar.emotion_auto import AutoEmotion, make_loader
+        dev = getattr(self.args, "emotion_predictor_device", "") or ""
+        if not dev:
+            d = getattr(self.eng, "device", None)
+            dev = str(d) if d is not None else "cuda"
+        self.auto = AutoEmotion(
+            loader=make_loader(path, dev), set_emotion=self._auto_set, notify=self._auto_notify,
+            initial=(self.emotion_info() or {}).get("emotion"),
+            min_conf=getattr(self.args, "emotion_auto_min_conf", None),
+            switch_conf=getattr(self.args, "emotion_auto_switch_conf", None),
+            margin=getattr(self.args, "emotion_auto_margin", None),
+            rest_s=getattr(self.args, "emotion_auto_rest_s", 2.5),
+            neutral=getattr(self.args, "emotion_auto_neutral", "neutral"),
+            enabled=bool(getattr(self.args, "emotion_auto", 1)))
+        print(f"[qwen_avatar] auto emotion: predictor {path} on {dev} "
+              f"(enabled={self.auto.enabled})", flush=True)
+
+    def _auto_set(self, emotion: str) -> None:
+        self.eng.set_emotion(emotion, blend=True)          # thread-safe; applied before the next step
+        self.stats["emotion_changes"] = self.stats.get("emotion_changes", 0) + 1
+
+    def _auto_notify(self, msg: dict) -> None:
+        ws, loop = self.agent, self.loop
+        if ws is None or loop is None or self.send_lock is None:
+            return
+
+        async def send():
+            try:
+                await self.send_json(ws, msg)
+            except Exception:                                    # noqa: BLE001 - informational only
+                pass
+        loop.call_soon_threadsafe(lambda: asyncio.ensure_future(send()))
+
+    def auto_info(self):
+        if self.auto is not None:
+            return self.auto.info()
+        return {"enabled": False, "state": "off", "error": self.auto_error} if self.auto_error else None
+
+    def on_text(self, data: dict) -> None:
+        if self.auto is not None:
+            self.auto.on_text(data)
 
     # ------------------------------------------------ called from the event loop
     def attach(self, ws) -> None:
         self.agent = ws
         self.viewer = False
         self.fifo.reset()
+        if self.auto is not None:
+            self.auto.reset()
         self._need_reset.set()
         self._update_active()
 
@@ -140,6 +211,8 @@ class AvatarService:
             # A new browser session: the Qwen controller's reply epochs restart at 1, so the
             # cancelled-epoch floor of the previous session must not refuse them.
             self.fifo.reset()
+            if self.auto is not None:
+                self.auto.reset()
             self._need_reset.set()
         self.viewer = bool(on)
         if not on:
@@ -161,8 +234,44 @@ class AvatarService:
         self.stats["segments" if ok else "rejected"] += 1
         return ok
 
+    def emotion_info(self):
+        f = getattr(self.eng, "emotion_info", None)
+        return f() if callable(f) else None
+
+    def set_emotion(self, data: dict) -> dict:
+        """{"emotion","cfg","strength","offset"} (any subset) -> new emotion state, or {"error"}.
+        {"auto": true|false} turns automatic emotion on/off; a manual "emotion" pauses it."""
+        auto = data.get("auto")
+        if auto is not None and auto != "":
+            if self.auto is None:
+                return {"error": self.auto_error or "no emotion predictor loaded "
+                        "(start with --emotion_predictor / AVATAR_EMOTION_PREDICTOR)"}
+            on = auto if isinstance(auto, bool) else str(auto).strip().lower() in ("1", "true", "on", "yes")
+            self.auto.set_enabled(on)
+            if not any(data.get(k) not in (None, "") for k in ("emotion", "cfg", "strength", "offset")):
+                return {**(self.emotion_info() or {}), "auto": self.auto.info()}
+        elif self.auto is not None and data.get("emotion") not in (None, ""):
+            self.auto.pause("manual emotion (POST /emotion {\"auto\": true} resumes)")
+        if not callable(getattr(self.eng, "set_emotion", None)) or self.emotion_info() is None:
+            return {"error": "no emotion adapter loaded (start with --emotion_pack / AVATAR_EMOTION_PACK)"}
+        try:
+            def num(k):
+                v = data.get(k)
+                return None if v is None or v == "" else float(v)
+            st = self.eng.set_emotion(data.get("emotion"), cfg=num("cfg"), strength=num("strength"),
+                                      offset=num("offset"), blend=bool(data.get("blend", True)))
+        except (ValueError, TypeError, RuntimeError) as e:
+            return {"error": str(e)}
+        # applied by the producer thread before its next step (the only thread that runs the model)
+        self.stats["emotion_changes"] = self.stats.get("emotion_changes", 0) + 1
+        if self.auto is not None:
+            st = {**st, "auto": self.auto.info()}
+        return st
+
     def on_cancel(self, epoch: int) -> None:
         self.fifo.cancel(epoch)
+        if self.auto is not None:
+            self.auto.on_cancel(epoch)
         with self._cancel_lock:
             self._cancels.append(int(epoch))
         self.stats["cancels"] += 1
@@ -281,6 +390,13 @@ class AvatarService:
         self._apply_cancels()
         t0 = time.perf_counter()
         pcm_i16, tags = self.fifo.take_step()
+        if self.auto is not None:
+            # A clause whose audio enters the student now gets its predicted emotion now
+            # (engine.set_emotion is applied at the start of eng.step, with a crossfade).
+            try:
+                self.auto.on_step(tags)
+            except Exception as e:                       # noqa: BLE001 - never stall the stream
+                self.auto.error = f"on_step: {type(e).__name__}: {e}"
         motion = self.eng.step(TL.i16_to_f32(pcm_i16))
         ready = self.delay.push(pcm_i16, tags)
         self.step_no += 1
@@ -326,7 +442,8 @@ class AvatarService:
                 "lead_steps": self.args.lead_steps, "gain": self.eng.gain,
                 "fifo_s": round(self.fifo.queued_samples() / TL.SR, 2),
                 "gpu_step_ms_p50": pct(self.t_step, 50), "gpu_step_ms_p95": pct(self.t_step, 95),
-                "jpeg_ms_p50": pct(self.t_jpeg, 50), "resyncs": self.pacer.resyncs, **self.stats}
+                "jpeg_ms_p50": pct(self.t_jpeg, 50), "resyncs": self.pacer.resyncs,
+                "emotion": self.emotion_info(), "emotion_auto": self.auto_info(), **self.stats}
 
     def reporter(self) -> None:
         while not self.stop.wait(self.args.report_s):
@@ -335,7 +452,7 @@ class AvatarService:
 
 
 def build_app(svc: AvatarService):
-    from fastapi import FastAPI
+    from fastapi import FastAPI, Request
     from fastapi.responses import JSONResponse
 
     app = FastAPI(title="Qwen avatar service (audio -> motion student)")
@@ -358,6 +475,23 @@ def build_app(svc: AvatarService):
     async def health():
         return JSONResponse(svc.health())
 
+    @app.get("/emotion")
+    async def get_emotion():
+        info = svc.emotion_info()
+        if info is not None:
+            info = {**info, "auto": svc.auto_info()}
+        return JSONResponse(info if info is not None else {"error": "no emotion adapter loaded"},
+                            status_code=200 if info is not None else 404)
+
+    @app.post("/emotion")
+    async def post_emotion(request: Request):
+        try:
+            data = await request.json()
+        except Exception:                                        # noqa: BLE001
+            data = dict(request.query_params)
+        res = svc.set_emotion(data if isinstance(data, dict) else {})
+        return JSONResponse(res, status_code=400 if "error" in res else 200)
+
     @app.websocket("/ws/agent")
     async def agent(ws: WebSocket):
         await ws.accept()
@@ -373,6 +507,8 @@ def build_app(svc: AvatarService):
             await svc.send_json(ws, {"type": "hello", "sample_rate": TL.SR, "step_ms": 80, "fps": 25,
                                      "lookahead_ms": svc.L * 80, "lead_steps": svc.args.lead_steps,
                                      "gain": svc.eng.gain, "ready": svc.ready,
+                                     "emotion": svc.emotion_info(),
+                                     "emotion_auto": svc.auto_info(),
                                      "error": svc.error if svc.fatal else None})
             while True:
                 msg = await ws.receive()
@@ -397,7 +533,13 @@ def build_app(svc: AvatarService):
                     print(f"[qwen_avatar] viewer {'on' if svc.viewer else 'off'}", flush=True)
                 elif kind == "reset":
                     svc.fifo.reset()
+                    if svc.auto is not None:
+                        svc.auto.reset()
                     svc._need_reset.set()
+                elif kind == "text":
+                    svc.on_text(data)                    # clause text before its audio (auto emotion)
+                elif kind == "emotion":
+                    await svc.send_json(ws, {"type": "emotion", **svc.set_emotion(data)})
                 elif kind == "health":
                     await svc.send_json(ws, {"type": "health", **svc.health()})
         except WebSocketDisconnect:
@@ -427,6 +569,28 @@ def main():
     ap.add_argument("--report_s", type=float, default=10.0)
     ap.add_argument("--max_errors", type=int, default=25,
                     help="stop the producer after this many failed steps in a row")
+    ap.add_argument("--emotion_pack", default="",
+                    help="emotion adapter (notebooks/05: emotion_adapter.pt); '' = original adapter only")
+    ap.add_argument("--emotion", default="", help="start emotion: none|neutral|happy|sad|angry|surprise|disgust")
+    ap.add_argument("--emotion_cfg", type=float, default=None, help="emotion guidance (default: the pack's)")
+    ap.add_argument("--emotion_strength", type=float, default=None, help="emotion embedding strength (1 = trained)")
+    ap.add_argument("--emotion_offset", type=float, default=None,
+                    help="additive data-driven expression offset (0 = off, PersonaPlex emotion_offset_scale)")
+    ap.add_argument("--emotion_predictor", default="",
+                    help="emotion predictor pack (notebooks/08: emotion_predictor.pt) -> automatic "
+                         "emotion from Aiden's reply text; needs --emotion_pack")
+    ap.add_argument("--emotion_predictor_device", default="", help="default: the avatar's device")
+    ap.add_argument("--emotion_auto", type=int, default=1, help="1: start with automatic emotion on")
+    ap.add_argument("--emotion_auto_min_conf", type=float, default=None,
+                    help="first clause of a reply: below this confidence -> neutral (default: the pack's)")
+    ap.add_argument("--emotion_auto_switch_conf", type=float, default=None,
+                    help="later clauses: confidence needed to switch (default: the pack's)")
+    ap.add_argument("--emotion_auto_margin", type=float, default=None,
+                    help="later clauses: probability lead over the current emotion (default: the pack's)")
+    ap.add_argument("--emotion_auto_rest_s", type=float, default=2.5,
+                    help="seconds of silence before returning to the rest emotion")
+    ap.add_argument("--emotion_auto_neutral", default="neutral", choices=["neutral", "none"],
+                    help="what a 'neutral' prediction shows: the neutral emotion or the original adapter")
     ap.add_argument("--self_test", type=int, default=1,
                     help="1: run one step through the producer path at startup")
     a = ap.parse_args()

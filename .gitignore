@@ -5,6 +5,7 @@
 # environments and caches (created by scripts/setup_env.sh, scripts/make_prompts.sh)
 /env/
 /env-tts/
+/env-emogen/
 /.miniforge/
 /.cache/
 /.bin/

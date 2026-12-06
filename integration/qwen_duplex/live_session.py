@@ -257,6 +257,27 @@ def found_line(result, limit=230):
     return f'Here’s what I found: {text}'
 
 
+# Lines the code speaks (not the model's own words). The avatar's emotion predictor keeps
+# the current emotion for them (the avatar service recognises them too; this is a hint).
+CODE_SPOKEN_PREFIXES = (SEARCH_ACK, 'I couldn’t verify that with web search',
+                        'This is a demo forecast, not live weather.',
+                        'The search didn’t turn up a clear answer', 'I couldn’t complete that lookup.',
+                        'Here’s what I found:')
+
+
+def code_spoken(text):
+    return str(text or '').strip().startswith(CODE_SPOKEN_PREFIXES)
+
+
+def last_assistant_text(history):
+    """What Aiden said in the previous turn (context for the avatar's emotion predictor)."""
+    for turn in reversed(history):
+        for m in reversed(turn):
+            if m.get('role') == 'assistant' and m.get('content'):
+                return str(m['content'])
+    return ''
+
+
 # Whisper invents a few stock phrases on clicks, breaths and room noise. The v1 run on a
 # RunPod 5090 produced five phantom "Thank you." and one "You" from non-speech sounds;
 # each one either started a reply the user never asked for or cancelled a reply that was
@@ -1089,6 +1110,20 @@ class Connection:
                 batch.append(item)
             if not batch:
                 break
+            avatar = getattr(self.demo, 'avatar', None)
+            say_text = (getattr(avatar, 'speak_text', None)
+                        if avatar and getattr(avatar, 'wants_text', False) is True else None)
+            if say_text is not None:
+                # The clause text goes to the avatar BEFORE synthesis: its emotion predictor
+                # runs while TTS works and the emotion switches when this clause's audio
+                # starts. Same seq as the speak_wav() call below; never delays speech.
+                prev = last_assistant_text(self.history)
+                for i, text in enumerate(batch):
+                    try:
+                        await say_text(r.epoch, len(r.chunks) + 1 + i, text, user=r.text,
+                                       prev=prev, code=code_spoken(text))
+                    except Exception as exc:
+                        LOG.debug('avatar text failed: %r', exc)
             # Two clauses per synthesis call: the TTS model runs at ~1x real time
             # per sentence, so batching is what lets it feed ahead of playback.
             result = await self.demo.tts.call({'op': 'tts', 'texts': batch})
