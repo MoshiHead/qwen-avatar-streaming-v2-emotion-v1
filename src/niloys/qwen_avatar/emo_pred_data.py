@@ -369,6 +369,11 @@ class VLLMBackend:
     name = "vllm"
 
     def __init__(self, model, max_model_len=4096, gpu_mem=0.88, seed=0, max_num_seqs=256):
+        import transformers
+        if int(transformers.__version__.split(".")[0]) >= 5:
+            # vLLM 0.10.2 calls tokenizer.all_special_tokens_extended, removed in transformers 5
+            raise RuntimeError(f"transformers {transformers.__version__} is too new for vLLM 0.10.2 (needs 4.56.x): "
+                               "re-run scripts/setup_emogen_env.sh (notebook 07, Section 4) to repair ./env-emogen")
         from vllm import LLM, SamplingParams
         self.SP = SamplingParams
         self.llm = LLM(model=str(model), dtype="bfloat16", gpu_memory_utilization=float(gpu_mem),
